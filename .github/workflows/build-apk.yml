@@ -1,37 +1,195 @@
-      - name: Compile Android APK
-        id: compile_apk
+name: Build JARVIS APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Build type (debug or release)"
+        required: false
+        default: "debug"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+
+concurrency:
+  group: jarvis-omega-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: JARVIS Omega Android Builder
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Xmx3g"
+
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Restore Buildozer & Gradle Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: jarvis-omega-v2-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            jarvis-omega-v2-${{ runner.os }}-ndk25b-bt3302-
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --fix-missing \
+            git zip unzip file wget curl \
+            build-essential \
+            autoconf automake libtool \
+            pkg-config cmake \
+            zlib1g-dev \
+            libncurses5-dev \
+            libffi-dev libssl-dev \
+            libltdl-dev
+
+      - name: Verify Files & Pin buildozer.spec
+        run: |
+          test -f main.py || { echo "ERROR: main.py missing"; exit 1; }
+          test -f buildozer.spec || { echo "ERROR: buildozer.spec missing"; exit 1; }
+
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          spec_path = Path("buildozer.spec")
+          raw_lines = spec_path.read_text(encoding="utf-8").splitlines()
+
+          desired = {
+              "android.api": "33",
+              "android.minapi": "21",
+              "android.ndk": "25b",
+              "android.build_tools": "33.0.2",
+              "android.accept_sdk_license": "True",
+          }
+
+          seen = {k: False for k in desired}
+          updated_lines = []
+
+          for line in raw_lines:
+              stripped = line.strip()
+              uncommented = stripped.lstrip("#").strip()
+              matched_key = None
+              for key in desired:
+                  if uncommented.startswith(key + " ") or uncommented.startswith(key + "="):
+                      matched_key = key
+                      break
+              if matched_key:
+                  updated_lines.append(f"{matched_key} = {desired[matched_key]}")
+                  seen[matched_key] = True
+              else:
+                  updated_lines.append(line)
+
+          insert_at = updated_lines.index("[app]") + 1 if "[app]" in updated_lines else 0
+          for key, val in reversed(list(desired.items())):
+              if not seen[key]:
+                  updated_lines.insert(insert_at, f"{key} = {val}")
+
+          spec_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+          EOF
+
+          echo "=== buildozer.spec Android Settings ==="
+          grep -nE "^android\.(api|minapi|ndk|build_tools|accept_sdk_license)" buildozer.spec
+
+      - name: Setup Buildozer Virtualenv
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install "Cython==0.29.34" "buildozer==1.6.0"
+
+      - name: Pre-install Android SDK 33, Build-Tools 33.0.2 & NDK 25b
+        run: |
+          set -e
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+
+          if [ ! -d "$SDK_ROOT/cmdline-tools/latest" ]; then
+            echo "Downloading Android command-line tools..."
+            wget -q -O /tmp/cmdline-tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdtools_tmp
+            mv /tmp/cmdtools_tmp/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdtools_tmp
+          fi
+
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-33" \
+            "build-tools;33.0.2" \
+            "ndk;25.2.9519653"
+
+          echo "=== Installed SDK Packages ==="
+          ls -la "$SDK_ROOT/build-tools" "$SDK_ROOT/platforms" "$SDK_ROOT/ndk" || true
+
+      - name: Build Android APK
+        id: build_apk
         run: |
           set -o pipefail
           source .venv/bin/activate
-          python3 -c '
-          from pathlib import Path
-          p = Path("buildozer.spec")
-          lines = p.read_text(encoding="utf-8").splitlines()
-          out = []
-          has_ndk = has_bt = has_lic = False
-          for line in lines:
-              s = line.lstrip("#").strip()
-              if s.startswith("android.ndk"):
-                  out.append("android.ndk = 25b")
-                  has_ndk = True
-              elif s.startswith("android.build_tools"):
-                  out.append("android.build_tools = 33.0.2")
-                  has_bt = True
-              elif s.startswith("android.accept_sdk_license"):
-                  out.append("android.accept_sdk_license = True")
-                  has_lic = True
-              else:
-                  out.append(line)
-          idx = out.index("[app]") + 1 if "[app]" in out else 0
-          if not has_ndk:
-              out.insert(idx, "android.ndk = 25b")
-          if not has_bt:
-              out.insert(idx, "android.build_tools = 33.0.2")
-          if not has_lic:
-              out.insert(idx, "android.accept_sdk_license = True")
-          p.write_text("\n".join(out) + "\n", encoding="utf-8")
-          '
-          grep -nE "android\.(ndk|build_tools|accept_sdk_license)" buildozer.spec
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          export PATH="$SDK_ROOT/build-tools/33.0.2:$SDK_ROOT/platform-tools:$PATH"
           MODE="${{ github.event.inputs.build_mode || 'debug' }}"
-          echo "Starting Buildozer build in mode: $MODE"
           buildozer -v android "$MODE" 2>&1 | tee build.log
+
+      - name: Package APK & SHA256
+        if: success()
+        run: |
+          mkdir -p artifacts_out
+          cp -v bin/*.apk artifacts_out/
+          cd artifacts_out
+          sha256sum *.apk > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload JARVIS APK Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-OMEGA-APK
+          path: artifacts_out/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show Failure Log Tail
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "=== LAST 60 LINES OF build.log ==="
+            tail -n 60 build.log
+          fi
+
+      - name: Upload Build Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-BUILD-LOG
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
