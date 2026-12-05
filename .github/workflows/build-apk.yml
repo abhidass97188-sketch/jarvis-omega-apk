@@ -1,46 +1,69 @@
-
-name: Build JARVIS APK
+name: Build JARVIS APK (Advance)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Build type (debug or release)"
+        required: false
+        default: "debug"
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+
+concurrency:
+  group: jarvis-omega-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: JARVIS APK Build
+    name: JARVIS Omega Android Builder
     runs-on: ubuntu-22.04
     timeout-minutes: 180
 
     env:
       PYTHONUNBUFFERED: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Xmx3g"
 
     steps:
       - name: Checkout Project
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Setup Java
+      - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Linux Dependencies
-        run: |
-          sudo apt-get update
+      - name: Restore Buildozer & Gradle Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: jarvis-omega-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            jarvis-omega-${{ runner.os }}-ndk25b-bt3302-
 
-          sudo apt-get install -y \
-            git zip unzip \
+      - name: Install System Build Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --fix-missing \
+            git zip unzip file \
             build-essential \
             autoconf automake libtool \
             pkg-config cmake \
@@ -49,68 +72,67 @@ jobs:
             libffi-dev libssl-dev \
             libltdl-dev
 
-      - name: Verify Project
+      - name: Verify & Enforce buildozer.spec SDK/NDK Pins
         run: |
-          echo "Checking JARVIS files..."
+          test -f main.py || { echo "ERROR: main.py missing"; exit 1; }
+          test -f buildozer.spec || { echo "ERROR: buildozer.spec missing"; exit 1; }
 
-          test -f main.py || {
-            echo "ERROR: main.py missing"
-            exit 1
+          grep -q "^android.ndk = 25b" buildozer.spec || {
+            echo "Enforcing android.ndk = 25b in buildozer.spec"
+            sed -i '/^# *(android.ndk)/c\android.ndk = 25b' buildozer.spec
           }
 
-          test -f buildozer.spec || {
-            echo "ERROR: buildozer.spec missing"
-            exit 1
+          grep -q "^android.build_tools = 33.0.2" buildozer.spec || {
+            echo "Enforcing android.build_tools = 33.0.2 in buildozer.spec"
+            sed -i '/^# *(android.build_tools)/c\android.build_tools = 33.0.2' buildozer.spec
           }
 
-          echo "Project files verified."
+          echo "--- Active SDK/NDK Config ---"
+          grep -E "^(title|package\.name|requirements|android\.(api|minapi|ndk|build_tools|accept_sdk_license))" buildozer.spec || true
 
-      - name: Install Stable Build Environment
+      - name: Setup Isolated Build Virtualenv
         run: |
           python -m venv .venv
           source .venv/bin/activate
-
-          python -m pip install --upgrade \
-            pip setuptools wheel
-
-          python -m pip install \
-            "Cython==0.29.34" \
-            "buildozer==1.6.0"
-
-          echo "Buildozer version:"
-          buildozer --version
-
-          echo "Java version:"
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install "Cython==0.29.34" "buildozer==1.6.0"
+          echo "Buildozer: $(buildozer --version)"
           java -version
 
-      - name: Build JARVIS APK
-        id: apk
+      - name: Compile Android APK
+        id: compile_apk
         run: |
           set -o pipefail
           source .venv/bin/activate
+          MODE="${{ github.event.inputs.build_mode || 'debug' }}"
+          echo "Starting Buildozer build in mode: $MODE"
+          buildozer -v android "$MODE" 2>&1 | tee build.log
 
-          buildozer -v android debug 2>&1 | tee build.log
-
-      - name: Check APK
+      - name: Package Artifacts & Checksums
         if: success()
         run: |
-          echo "Checking generated APK..."
+          mkdir -p artifacts_out
+          cp -v bin/*.apk artifacts_out/
+          cd artifacts_out
+          sha256sum *.apk > SHA256SUMS.txt
+          ls -lh
 
-          find bin -maxdepth 1 -type f -name "*.apk" -print
-
-          test -n "$(find bin -maxdepth 1 -type f -name '*.apk' -print -quit)" || {
-            echo "APK not generated"
-            exit 1
-          }
-
-      - name: Upload APK
+      - name: Upload JARVIS APK Artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: JARVIS-OMEGA-APK
-          path: bin/*.apk
+          path: artifacts_out/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
+
+      - name: Print Failure Tail & Upload Log
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "=== LAST 60 LINES OF build.log ==="
+            tail -n 60 build.log
+          fi
 
       - name: Upload Build Error Log
         if: always()
