@@ -12,76 +12,89 @@ permissions:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-22.04
     timeout-minutes: 120
 
     env:
-      PIP_DISABLE_PIP_VERSION_CHECK: "1"
       PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
+      # 1. Download project
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # 2. Setup Python (pip cache disabled)
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
+      # 3. Setup Java
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
+      # 4. Install Linux dependencies
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip \
+            git \
+            zip \
+            unzip \
             build-essential \
-            autoconf automake libtool \
-            pkg-config cmake \
+            autoconf \
+            automake \
+            libtool \
+            pkg-config \
+            cmake \
             zlib1g-dev \
             libncurses5-dev \
-            libffi-dev libssl-dev \
+            libffi-dev \
+            libssl-dev \
             libltdl-dev
 
+      # 5. Check project files
       - name: Check project files
         run: |
-          test -f buildozer.spec || {
-            echo "ERROR: buildozer.spec not found in project root"
-            exit 1
-          }
-          test -f main.py || {
-            echo "ERROR: main.py not found in project root"
-            exit 1
-          }
+          echo "Checking JARVIS project..."
 
+          if [ ! -f buildozer.spec ]; then
+            echo "ERROR: buildozer.spec missing!"
+            exit 1
+          fi
+
+          if [ ! -f main.py ]; then
+            echo "ERROR: main.py missing!"
+            exit 1
+          fi
+
+          echo "Project files found successfully."
+
+      # 6. Install Buildozer
       - name: Install Buildozer
         run: |
           python -m venv .venv
-          . .venv/bin/activate
+          source .venv/bin/activate
+
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install "cython==0.29.34" buildozer
+          python -m pip install "cython==0.29.34"
+          python -m pip install buildozer
+
           buildozer --version
 
-      - name: Cache Android build files
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.buildozer
-          key: jarvis-android-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
-          restore-keys: |
-            jarvis-android-${{ runner.os }}-
-
+      # 7. Build Android APK
       - name: Build Android Debug APK
         run: |
-          . .venv/bin/activate
+          source .venv/bin/activate
           buildozer -v android debug
 
-      - name: Upload APK
+      # 8. Upload APK
+      - name: Upload APK Artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
