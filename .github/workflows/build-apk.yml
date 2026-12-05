@@ -12,16 +12,16 @@ permissions:
 
 jobs:
   build:
-    name: Build JARVIS Android APK
+    name: JARVIS APK Build
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     env:
       PYTHONUNBUFFERED: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
-      - name: Checkout code
+      - name: Checkout Project
         uses: actions/checkout@v4
 
       - name: Setup Python
@@ -35,100 +35,88 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Linux dependencies
+      - name: Install Linux Dependencies
         run: |
           sudo apt-get update
+
           sudo apt-get install -y \
             git zip unzip \
             build-essential \
             autoconf automake libtool \
             pkg-config cmake \
-            zlib1g-dev libncurses5-dev \
-            libffi-dev libssl-dev libltdl-dev
+            zlib1g-dev \
+            libncurses5-dev \
+            libffi-dev libssl-dev \
+            libltdl-dev
 
-      - name: Check project files
+      - name: Verify Project
         run: |
-          test -f buildozer.spec || {
-            echo "ERROR: buildozer.spec missing"
-            exit 1
-          }
+          echo "Checking JARVIS files..."
 
           test -f main.py || {
             echo "ERROR: main.py missing"
             exit 1
           }
 
-          echo "Project files OK"
+          test -f buildozer.spec || {
+            echo "ERROR: buildozer.spec missing"
+            exit 1
+          }
 
-      - name: Install Buildozer
+          echo "Project files verified."
+
+      - name: Install Stable Build Environment
         run: |
           python -m venv .venv
           source .venv/bin/activate
 
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install "cython==0.29.34" buildozer
+          python -m pip install --upgrade \
+            pip setuptools wheel
 
+          python -m pip install \
+            "Cython==0.29.34" \
+            "buildozer==1.6.0"
+
+          echo "Buildozer version:"
           buildozer --version
 
-      - name: Fix Android Build Tools Preview Selection
+          echo "Java version:"
+          java -version
+
+      - name: Build JARVIS APK
+        id: apk
         run: |
+          set -o pipefail
           source .venv/bin/activate
 
-          python - <<'PY'
-          from pathlib import Path
-          import buildozer.targets.android as android
+          buildozer -v android debug 2>&1 | tee build.log
 
-          path = Path(android.__file__)
-          source = path.read_text()
-
-          old = "build_tools_versions.append(parse(version))"
-
-          new = """parsed_version = parse(version)
-                  if not parsed_version.is_prerelease:
-                      build_tools_versions.append(parsed_version)"""
-
-          if old not in source:
-              raise SystemExit(
-                  "ERROR: Buildozer version selector was not found. "
-                  "Cannot safely apply patch."
-              )
-
-          source = source.replace(old, new, 1)
-          path.write_text(source)
-
-          check = path.read_text()
-
-          if "if not parsed_version.is_prerelease:" not in check:
-              raise SystemExit("ERROR: Patch verification failed")
-
-          print("SUCCESS: Preview build-tools versions will be ignored.")
-          PY
-
-      - name: Cache Android SDK and NDK
-        uses: actions/cache@v4
-        with:
-          path: ~/.buildozer
-          key: jarvis-stable-sdk-v2-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
-
-      - name: Build Android Debug APK
+      - name: Check APK
+        if: success()
         run: |
-          source .venv/bin/activate
-          buildozer -v android debug
+          echo "Checking generated APK..."
 
-      - name: Verify APK
-        run: |
-          ls -lah bin/
-          find bin -maxdepth 1 -name "*.apk" -type f
+          find bin -maxdepth 1 -type f -name "*.apk" -print
 
-          test -n "$(find bin -maxdepth 1 -name '*.apk' -type f -print -quit)" || {
-            echo "ERROR: APK was not generated"
+          test -n "$(find bin -maxdepth 1 -type f -name '*.apk' -print -quit)" || {
+            echo "APK not generated"
             exit 1
           }
 
-      - name: Upload APK Artifact
+      - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: JARVIS-OMEGA-APK
           path: bin/*.apk
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Build Error Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-BUILD-LOG
+          path: build.log
+          if-no-files-found: ignore
           retention-days: 7
