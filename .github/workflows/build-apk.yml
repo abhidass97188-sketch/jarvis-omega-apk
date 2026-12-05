@@ -54,9 +54,9 @@ jobs:
             ~/.buildozer
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: jarvis-omega-v2-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
+          key: jarvis-omega-v3-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            jarvis-omega-v2-${{ runner.os }}-ndk25b-bt3302-
+            jarvis-omega-v3-${{ runner.os }}-ndk25b-bt3302-
 
       - name: Install System Dependencies
         run: |
@@ -115,7 +115,6 @@ jobs:
           spec_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
           EOF
 
-          echo "=== buildozer.spec Android Settings ==="
           grep -nE "^android\.(api|minapi|ndk|build_tools|accept_sdk_license)" buildozer.spec
 
       - name: Setup Buildozer Virtualenv
@@ -125,29 +124,26 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install "Cython==0.29.34" "buildozer==1.6.0"
 
-      - name: Pre-install Android SDK 33, Build-Tools 33.0.2 & NDK 25b
+      - name: Prepare Android SDK & sdkmanager Link
         run: |
           set -e
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK_ROOT/cmdline-tools"
+          mkdir -p "$SDK_ROOT/tools/bin" "$SDK_ROOT/cmdline-tools"
 
-          if [ ! -d "$SDK_ROOT/cmdline-tools/latest" ]; then
-            echo "Downloading Android command-line tools..."
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
             wget -q -O /tmp/cmdline-tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdtools_tmp
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
             mv /tmp/cmdtools_tmp/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
             rm -rf /tmp/cmdline-tools.zip /tmp/cmdtools_tmp
           fi
 
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
+          ln -sf "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "$SDK_ROOT/tools/bin/sdkmanager"
+          yes | "$SDK_ROOT/tools/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDK_ROOT/tools/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
             "platforms;android-33" \
-            "build-tools;33.0.2" \
-            "ndk;25.2.9519653"
-
-          echo "=== Installed SDK Packages ==="
-          ls -la "$SDK_ROOT/build-tools" "$SDK_ROOT/platforms" "$SDK_ROOT/ndk" || true
+            "build-tools;33.0.2"
 
       - name: Build Android APK
         id: build_apk
@@ -155,7 +151,7 @@ jobs:
           set -o pipefail
           source .venv/bin/activate
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-          export PATH="$SDK_ROOT/build-tools/33.0.2:$SDK_ROOT/platform-tools:$PATH"
+          export PATH="$SDK_ROOT/tools/bin:$SDK_ROOT/build-tools/33.0.2:$SDK_ROOT/platform-tools:$PATH"
           MODE="${{ github.event.inputs.build_mode || 'debug' }}"
           buildozer -v android "$MODE" 2>&1 | tee build.log
 
