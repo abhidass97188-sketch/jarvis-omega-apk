@@ -15,15 +15,15 @@ from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 
-__version__ = "3.0.0"
-GEMINI_MODEL = "gemini-2.5-flash"
+__version__ = "3.1.0"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent"
 )
 
 SYSTEM_INSTRUCTION = (
-    "You are JARVIS OMEGA v3.0, a text-based personal assistant and Indian stock market "
+    "You are JARVIS OMEGA v3.1, a text-based personal assistant and Indian stock market "
     "research/scanner analyst for NSE/BSE equities and indices (NIFTY, BANKNIFTY, FINNIFTY). "
     "Reply clearly and concisely in the user's language (Hindi, Hinglish, or English). "
     "When asked about market scanning, momentum, volume, news, or intraday/swing levels, "
@@ -56,9 +56,8 @@ class JarvisOmegaRoot(BoxLayout):
 
         font_kw = {"font_name": self.font_name} if self.font_name else {}
 
-        # Header
         self.header_label = Label(
-            text="JARVIS OMEGA v3.0 | ASSISTANT & SCANNER",
+            text="JARVIS OMEGA v3.1 | ASSISTANT & SCANNER",
             size_hint_y=None,
             height=38,
             bold=True,
@@ -67,7 +66,6 @@ class JarvisOmegaRoot(BoxLayout):
         )
         self.add_widget(self.header_label)
 
-        # API Key bar
         key_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=44, spacing=8)
         self.api_key_input = TextInput(
             hint_text="Enter Gemini API Key",
@@ -92,7 +90,6 @@ class JarvisOmegaRoot(BoxLayout):
         key_row.add_widget(save_btn)
         self.add_widget(key_row)
 
-        # Quick action presets (text-only, no auto-trade, no fixed 1%/0.9%/5x)
         preset_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=38, spacing=6)
         scan_btn = Button(
             text="NSE/BSE Scan",
@@ -132,7 +129,6 @@ class JarvisOmegaRoot(BoxLayout):
         preset_row.add_widget(clear_btn)
         self.add_widget(preset_row)
 
-        # Status bar
         self.status_label = Label(
             text="Status: Ready",
             size_hint_y=None,
@@ -145,11 +141,10 @@ class JarvisOmegaRoot(BoxLayout):
         self.status_label.bind(size=self._update_status_text_size)
         self.add_widget(self.status_label)
 
-        # Scrollable chat output
         self.scroll_view = ScrollView(size_hint=(1, 1), do_scroll_x=False)
         wrap_w = max(120, (Window.width or 360) - 24)
         self.output_label = Label(
-            text="JARVIS OMEGA v3.0 ready.\nSave your Gemini API Key and start chatting or scanning.",
+            text="JARVIS OMEGA v3.1 ready.\nSave your Gemini API Key and start chatting or scanning.",
             size_hint_y=None,
             halign="left",
             valign="top",
@@ -162,7 +157,6 @@ class JarvisOmegaRoot(BoxLayout):
         self.scroll_view.add_widget(self.output_label)
         self.add_widget(self.scroll_view)
 
-        # Message input box
         self.prompt_input = TextInput(
             hint_text="Type message or market query for JARVIS...",
             size_hint_y=None,
@@ -176,7 +170,6 @@ class JarvisOmegaRoot(BoxLayout):
         )
         self.add_widget(self.prompt_input)
 
-        # Send button
         self.send_btn = Button(
             text="Send to JARVIS",
             size_hint_y=None,
