@@ -1,7 +1,11 @@
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
 import ssl
+import struct
 import threading
 import time
 import traceback
@@ -20,7 +24,7 @@ from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 
-__version__ = "5.0.0"
+__version__ = "5.3.0"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -28,7 +32,7 @@ GEMINI_ENDPOINT = (
 )
 
 SYSTEM_INSTRUCTION = (
-    "You are JARVIS OMEGA v5.0, an elite, sharp, analytical bilingual (Hindi and English) "
+    "You are JARVIS OMEGA v5.3, an elite, sharp, analytical bilingual (Hindi and English) "
     "personal AI assistant and Indian stock market strategist for NSE/BSE equities and indices "
     "(NIFTY, BANKNIFTY, FINNIFTY). Reply decisively, clearly, and concisely in the user's "
     "language. Scan momentum, volume, price action, and news context to give structured "
@@ -108,7 +112,8 @@ class AndroidDeviceBridge:
             return False, f"Call failed: {exc}"
 
     def play_youtube_for_mood(self, mood):
-        query = urllib.parse.quote(f"{mood} music songs")
+        clean_mood = str(mood or "chill").strip()
+        query = urllib.parse.quote(f"{clean_mood} music songs")
         url = f"https://www.youtube.com/results?search_query={query}"
         try:
             from jnius import autoclass  # type: ignore
@@ -122,17 +127,17 @@ class AndroidDeviceBridge:
                 yt_intent.setPackage("com.google.android.youtube")
                 try:
                     activity.startActivity(yt_intent)
-                    return True, f"Playing YouTube for '{mood}' mood..."
+                    return True, f"Playing YouTube for '{clean_mood}' mood..."
                 except Exception:
                     activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    return True, f"Opened YouTube for '{mood}' mood."
+                    return True, f"Opened YouTube for '{clean_mood}' mood."
         except Exception as exc:
             self.log_fn("YT_ERR", f"{exc}\n{traceback.format_exc()}")
         return False, f"YouTube ready: {url}"
 
 
 class AngelOneFeedClient:
-    """Angel One SmartAPI session & quote/position helper (paper trading only, no live order)."""
+    """Angel One SmartAPI session & quote helper (paper trading only, no live order)."""
 
     LOGIN_URL = (
         "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword"
@@ -140,30 +145,34 @@ class AngelOneFeedClient:
     LTP_URL = (
         "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getLtp"
     )
-    POSITION_URL = (
-        "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getPosition"
-    )
 
     def __init__(self, creds, ssl_ctx, log_fn):
-        self.creds = creds or {}
+        self.creds = dict(creds or {})
         self.ssl_ctx = ssl_ctx
         self.log_fn = log_fn
         self.jwt_token = None
+        self._last_login_attempt = 0.0
+
+    def has_credentials(self):
+        c = self.creds
+        return bool(
+            (c.get("client_id") or "").strip()
+            and (c.get("mpin") or "").strip()
+            and (c.get("api_key") or "").strip()
+            and (c.get("totp_secret") or "").strip()
+        )
 
     def _generate_totp(self):
-        secret = (self.creds.get("totp_secret") or "").strip().replace(" ", "").upper()
+        raw_secret = (self.creds.get("totp_secret") or "").strip().upper()
+        secret = re.sub(r"[^A-Z2-7]", "", raw_secret)
         if not secret:
             return ""
         try:
-            import base64
-            import hashlib
-            import struct
-
             padded = secret + "=" * ((8 - len(secret) % 8) % 8)
             key = base64.b32decode(padded, casefold=True)
             counter = int(time.time()) // 30
             msg = struct.pack(">Q", counter)
-            digest = hashlib.hmac.new(key, msg, hashlib.sha1).digest()
+            digest = hmac.new(key, msg, hashlib.sha1).digest()
             offset = digest[-1] & 0x0F
             code = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
             return f"{code % 1000000:06d}"
@@ -199,23 +208,21 @@ class AngelOneFeedClient:
         with urllib.request.urlopen(req, **kwargs) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
-    def _get_json(self, url):
-        req = urllib.request.Request(url, headers=self._headers(auth=True), method="GET")
-        kwargs = {"timeout": 20}
-        if self.ssl_ctx is not None:
-            kwargs["context"] = self.ssl_ctx
-        with urllib.request.urlopen(req, **kwargs) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-
     def ensure_session(self):
         if self.jwt_token:
             return True, "Connected"
+        if not self.has_credentials():
+            return False, "Missing Angel One credentials"
+        now = time.time()
+        if now - self._last_login_attempt < 15.0:
+            return False, "Login cooldown"
+        self._last_login_attempt = now
+
         client_code = (self.creds.get("client_id") or "").strip()
         password = (self.creds.get("mpin") or "").strip()
-        api_key = (self.creds.get("api_key") or "").strip()
         totp = self._generate_totp()
-        if not (client_code and password and api_key and totp):
-            return False, "Missing Angel One credentials"
+        if not totp:
+            return False, "Invalid TOTP secret"
         try:
             res = self._post_json(
                 self.LOGIN_URL,
@@ -245,9 +252,18 @@ class AngelOneFeedClient:
                 },
                 auth=True,
             )
-            data = res.get("data") or {}
-            ltp = data.get("ltp")
+            if not res.get("status"):
+                err_code = str(res.get("errorcode") or "").upper()
+                if "AG8001" in err_code or "AUTH" in str(res.get("message") or "").upper():
+                    self.jwt_token = None
+                return None
+            ltp = ((res.get("data") or {}).get("ltp"))
             return float(ltp) if ltp is not None else None
+        except urllib.error.HTTPError as http_err:
+            if http_err.code in (401, 403):
+                self.jwt_token = None
+            self.log_fn("ANGEL_LTP_HTTP", str(http_err))
+            return None
         except Exception as exc:
             self.log_fn("ANGEL_LTP", str(exc))
             return None
@@ -277,6 +293,10 @@ class JarvisOmegaDashboard(BoxLayout):
         self.knowledge = []
         self.paper_positions = []
         self.pending_youtube_mood = False
+        self._tick_inflight = False
+        self._feed_client = None
+        self._feed_creds_sig = None
+
         self.config_data = {
             "gemini_api_key": "",
             "contacts": {},
@@ -292,7 +312,7 @@ class JarvisOmegaDashboard(BoxLayout):
         # 1. Top Command Header
         top_bar = BoxLayout(orientation="horizontal", size_hint_y=None, height=34, spacing=6)
         self.header_label = Label(
-            text="JARVIS Ω v5.0 | PRO TRADING & AI CONSOLE",
+            text="JARVIS Ω v5.3 | PRO TRADING & AI CONSOLE",
             halign="left",
             valign="middle",
             bold=True,
@@ -303,7 +323,7 @@ class JarvisOmegaDashboard(BoxLayout):
         self.api_pill = Label(
             text="PAPER ONLY",
             size_hint_x=None,
-            width=102,
+            width=110,
             bold=True,
             color=(0.20, 0.92, 0.55, 1),
             **font_kw,
@@ -313,7 +333,9 @@ class JarvisOmegaDashboard(BoxLayout):
         self.add_widget(top_bar)
 
         # 2. Live Paper P&L Telemetry Banner (Green for profit, Red for loss)
-        self.pnl_banner = BoxLayout(orientation="horizontal", size_hint_y=None, height=44, padding=(8, 4), spacing=8)
+        self.pnl_banner = BoxLayout(
+            orientation="horizontal", size_hint_y=None, height=44, padding=(8, 4), spacing=8
+        )
         with self.pnl_banner.canvas.before:
             self._pnl_bg_color = Color(0.11, 0.14, 0.19, 1)
             self._pnl_bg_rect = Rectangle(pos=self.pnl_banner.pos, size=self.pnl_banner.size)
@@ -345,7 +367,7 @@ class JarvisOmegaDashboard(BoxLayout):
         self.add_widget(self.pnl_banner)
 
         # 3. Live Paper Positions Strip
-        self.pos_scroll = ScrollView(size_hint_y=None, height=62, do_scroll_x=False)
+        self.pos_scroll = ScrollView(size_hint_y=None, height=74, do_scroll_x=False)
         self.pos_box = GridLayout(cols=1, size_hint_y=None, spacing=3)
         self.pos_box.bind(minimum_height=self.pos_box.setter("height"))
         self.pos_scroll.add_widget(self.pos_box)
@@ -419,7 +441,7 @@ class JarvisOmegaDashboard(BoxLayout):
 
         # 6. Status Strip
         self.status_label = Label(
-            text="Status: Ready | Say 'paper buy 25000 in NIFTY' or ask for market scan",
+            text="Status: Ready | 'paper buy 25000 in NIFTY at 24500', 'paper alert NIFTY sl 24350 tgt 24800'",
             size_hint_y=None,
             height=22,
             halign="left",
@@ -435,10 +457,10 @@ class JarvisOmegaDashboard(BoxLayout):
         wrap_w = max(120, (Window.width or 360) - 18)
         self.output_label = Label(
             text=(
-                "JARVIS Ω v5.0 ONLINE.\n"
-                "- Paper Trade Command: 'paper buy 50000 in RELIANCE at 2850' or 'paper sell 20000 in BANKNIFTY'\n"
-                "- Live Green/Red P&L updates continuously on top banner.\n"
-                "- Commands: 'call my wife', 'play music youtube', 'learn: ...', 'apk gen: ...'"
+                "JARVIS Ω v5.3 ONLINE.\n"
+                "- Paper Trade: 'paper buy 50000 in RELIANCE at 2850', 'paper alert RELIANCE sl 2810 tgt 2910', 'close paper RELIANCE'\n"
+                "- Scan & Recall: 'watch BANKNIFTY', 'learn: ...', 'recall: ...', 'forget: ...', 'diag'\n"
+                "- Device: 'call my wife', 'play music youtube', 'apk gen: ...'"
             ),
             size_hint_y=None,
             halign="left",
@@ -454,7 +476,7 @@ class JarvisOmegaDashboard(BoxLayout):
 
         # 8. Command Box & Execute Button
         self.prompt_input = TextInput(
-            hint_text="Command JARVIS (e.g., 'paper buy 30000 in TATAMOTORS', 'scan NSE momentum', 'call my wife')...",
+            hint_text="Command JARVIS (e.g., 'paper buy 30000 in TATAMOTORS at 980', 'watch NIFTY', 'call my wife')...",
             size_hint_y=None,
             height=74,
             multiline=True,
@@ -482,14 +504,45 @@ class JarvisOmegaDashboard(BoxLayout):
         self._load_history()
         self._load_knowledge()
         self._load_paper_positions()
+        self._sync_feed_pill()
         self._render_paper_pnl_ui()
 
-        # Live P&L ticker every 2.5s (uses SmartAPI LTP when connected, or subtle live tick for paper monitoring)
         Clock.schedule_interval(self._live_paper_tick, 2.5)
 
+    def _sync_feed_pill(self):
+        angel = self.config_data.get("angel_one") or {}
+        has_angel = bool(
+            (angel.get("client_id") or "").strip()
+            and (angel.get("api_key") or "").strip()
+            and (angel.get("mpin") or "").strip()
+            and (angel.get("totp_secret") or "").strip()
+        )
+        if has_angel:
+            self.api_pill.text = "PAPER+FEED"
+            self.api_pill.color = (0.30, 0.90, 1.0, 1)
+        else:
+            self.api_pill.text = "PAPER ONLY"
+            self.api_pill.color = (0.20, 0.92, 0.55, 1)
+
+    def _get_feed_client(self):
+        angel = self.config_data.get("angel_one") or {}
+        sig = (
+            (angel.get("api_key") or "").strip(),
+            (angel.get("client_id") or "").strip(),
+            (angel.get("mpin") or "").strip(),
+            (angel.get("totp_secret") or "").strip(),
+        )
+        if self._feed_client is None or self._feed_creds_sig != sig:
+            self._feed_client = AngelOneFeedClient(angel, self._build_ssl_context(), self._log_error)
+            self._feed_creds_sig = sig
+        return self._feed_client
+
     def _sync_pnl_bg(self, instance, _value):
-        self._pnl_bg_rect.pos = instance.pos
-        self._pnl_bg_rect.size = instance.size
+        try:
+            self._pnl_bg_rect.pos = instance.pos
+            self._pnl_bg_rect.size = instance.size
+        except Exception:
+            pass
 
     def _log_error(self, tag, detail):
         try:
@@ -538,9 +591,13 @@ class JarvisOmegaDashboard(BoxLayout):
             self._log_error("LOAD_CFG", str(exc))
 
     def _save_config(self):
-        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(self.config_data, f, ensure_ascii=False)
+        try:
+            os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(self.config_data, f, ensure_ascii=False)
+            self._sync_feed_pill()
+        except Exception as exc:
+            self._log_error("SAVE_CFG", str(exc))
 
     def _load_history(self):
         try:
@@ -584,9 +641,28 @@ class JarvisOmegaDashboard(BoxLayout):
             return
         self.knowledge.append(clean)
         self.knowledge = self.knowledge[-35:]
-        os.makedirs(os.path.dirname(self.knowledge_path), exist_ok=True)
-        with open(self.knowledge_path, "w", encoding="utf-8") as f:
-            json.dump(self.knowledge, f, ensure_ascii=False)
+        try:
+            os.makedirs(os.path.dirname(self.knowledge_path), exist_ok=True)
+            with open(self.knowledge_path, "w", encoding="utf-8") as f:
+                json.dump(self.knowledge, f, ensure_ascii=False)
+        except Exception as exc:
+            self._log_error("SAVE_KB", str(exc))
+
+    def _forget_knowledge_matching(self, query):
+        q = str(query or "").strip().lower()
+        if not q:
+            return 0
+        before = len(self.knowledge)
+        self.knowledge = [x for x in self.knowledge if q not in x.lower()]
+        removed = before - len(self.knowledge)
+        if removed:
+            try:
+                os.makedirs(os.path.dirname(self.knowledge_path), exist_ok=True)
+                with open(self.knowledge_path, "w", encoding="utf-8") as f:
+                    json.dump(self.knowledge, f, ensure_ascii=False)
+            except Exception as exc:
+                self._log_error("FORGET_KB", str(exc))
+        return removed
 
     def _load_paper_positions(self):
         try:
@@ -602,11 +678,13 @@ class JarvisOmegaDashboard(BoxLayout):
         try:
             os.makedirs(os.path.dirname(self.paper_path), exist_ok=True)
             with open(self.paper_path, "w", encoding="utf-8") as f:
-                json.dump(self.paper_positions[-12:], f, ensure_ascii=False)
+                json.dump(self.paper_positions[-25:], f, ensure_ascii=False)
         except Exception as exc:
             self._log_error("SAVE_PAPER", str(exc))
 
     def _position_pnl(self, pos):
+        if pos.get("status") == "CLOSED" and pos.get("closed_pnl") is not None:
+            return float(pos.get("closed_pnl", 0.0) or 0.0)
         side = pos.get("side", "BUY")
         entry = float(pos.get("entry_price", 100.0) or 100.0)
         ltp = float(pos.get("ltp", entry) or entry)
@@ -615,16 +693,33 @@ class JarvisOmegaDashboard(BoxLayout):
             return (entry - ltp) * qty
         return (ltp - entry) * qty
 
+    def _check_position_alerts(self, pos, ltp):
+        if pos.get("alert_triggered"):
+            return None
+        sl = pos.get("sl")
+        tgt = pos.get("tgt")
+        sym = pos.get("symbol", "SYMBOL")
+        if sl is not None and ltp <= float(sl):
+            pos["alert_triggered"] = True
+            return f"ALERT {sym}: LTP {ltp:.2f} reached SL {float(sl):.2f}"
+        if tgt is not None and ltp >= float(tgt):
+            pos["alert_triggered"] = True
+            return f"ALERT {sym}: LTP {ltp:.2f} reached Target {float(tgt):.2f}"
+        return None
+
     def _render_paper_pnl_ui(self):
         open_pos = [p for p in self.paper_positions if p.get("status", "OPEN") == "OPEN"]
-        total_pnl = sum(self._position_pnl(p) for p in open_pos)
+        closed_pos = [p for p in self.paper_positions if p.get("status") == "CLOSED"]
+        unrealized_pnl = sum(self._position_pnl(p) for p in open_pos)
+        realized_pnl = sum(float(p.get("closed_pnl", 0.0) or 0.0) for p in closed_pos)
+        net_pnl = unrealized_pnl + realized_pnl
 
-        if total_pnl > 0.005:
-            self.pnl_total_label.text = f"LIVE PAPER P&L: +₹{total_pnl:,.2f}"
+        if unrealized_pnl > 0.005:
+            self.pnl_total_label.text = f"LIVE PAPER P&L: +₹{unrealized_pnl:,.2f}"
             self.pnl_total_label.color = (0.20, 0.96, 0.52, 1)
             self._pnl_bg_color.rgba = (0.07, 0.22, 0.14, 1)
-        elif total_pnl < -0.005:
-            self.pnl_total_label.text = f"LIVE PAPER P&L: -₹{abs(total_pnl):,.2f}"
+        elif unrealized_pnl < -0.005:
+            self.pnl_total_label.text = f"LIVE PAPER P&L: -₹{abs(unrealized_pnl):,.2f}"
             self.pnl_total_label.color = (1.0, 0.34, 0.34, 1)
             self._pnl_bg_color.rgba = (0.25, 0.08, 0.10, 1)
         else:
@@ -632,13 +727,19 @@ class JarvisOmegaDashboard(BoxLayout):
             self.pnl_total_label.color = (0.88, 0.92, 0.96, 1)
             self._pnl_bg_color.rgba = (0.11, 0.14, 0.19, 1)
 
-        self.pnl_meta_label.text = f"{len(open_pos)} Paper Trades"
+        r_sign = "+" if realized_pnl >= 0 else "-"
+        self.pnl_meta_label.text = f"{len(open_pos)} Open | R:{r_sign}₹{abs(realized_pnl):,.0f}"
 
         self.pos_box.clear_widgets()
         font_kw = {"font_name": self.font_name} if self.font_name else {}
         if not open_pos:
+            n_sign = "+" if net_pnl >= 0 else "-"
+            summary_txt = (
+                f"No open paper trades (Net Realized: {n_sign}₹{abs(net_pnl):,.2f}). "
+                "Say 'paper buy 25000 in NIFTY at 24500'"
+            )
             lbl = Label(
-                text="No open paper trades. Command: 'paper buy 25000 in NIFTY at 24500'",
+                text=summary_txt,
                 size_hint_y=None,
                 height=22,
                 halign="left",
@@ -661,7 +762,7 @@ class JarvisOmegaDashboard(BoxLayout):
             row_lbl = Label(
                 text=line,
                 size_hint_y=None,
-                height=20,
+                height=18,
                 halign="left",
                 bold=True,
                 color=col,
@@ -671,60 +772,197 @@ class JarvisOmegaDashboard(BoxLayout):
             self.pos_box.add_widget(row_lbl)
 
     def _live_paper_tick(self, _dt):
+        if self._tick_inflight:
+            return
         open_pos = [p for p in self.paper_positions if p.get("status", "OPEN") == "OPEN"]
         if not open_pos:
             return
+        self._tick_inflight = True
         threading.Thread(target=self._update_paper_ltp_worker, daemon=True).start()
 
     def _update_paper_ltp_worker(self):
         try:
-            ssl_ctx = self._build_ssl_context()
-            client = AngelOneFeedClient(
-                self.config_data.get("angel_one") or {}, ssl_ctx, self._log_error
-            )
+            client = self._get_feed_client()
             changed = False
+            alerts = []
             now_sec = int(time.time())
             for idx, p in enumerate(self.paper_positions):
                 if p.get("status", "OPEN") != "OPEN":
                     continue
                 entry = float(p.get("entry_price", 100.0) or 100.0)
-                cur_ltp = float(p.get("ltp", entry) or entry)
                 live_ltp = client.fetch_ltp(
                     p.get("symbol", "NIFTY"),
                     p.get("exchange", "NSE"),
                     p.get("token", "2885"),
                 )
                 if live_ltp and live_ltp > 0:
-                    p["ltp"] = round(live_ltp, 2)
-                    changed = True
+                    new_ltp = round(live_ltp, 2)
                 else:
-                    # Smooth oscillation around entry when external feed is not connected
                     wave = (((now_sec + idx * 3) % 7) - 3) * 0.0018
-                    p["ltp"] = round(max(0.05, entry * (1.0 + wave)), 2)
-                    changed = True
+                    new_ltp = round(max(0.05, entry * (1.0 + wave)), 2)
+                p["ltp"] = new_ltp
+                changed = True
+                alert_txt = self._check_position_alerts(p, new_ltp)
+                if alert_txt:
+                    alerts.append(alert_txt)
+
             if changed:
-                Clock.schedule_once(lambda _dt: self._render_paper_pnl_ui(), 0)
+                def _apply_ui(_dt):
+                    self._render_paper_pnl_ui()
+                    for a in alerts:
+                        self._append_output(f"JARVIS: {a}")
+                        self.status_label.text = f"Status: {a}"
+                        self.device.speak(a)
+
+                Clock.schedule_once(_apply_ui, 0)
         except Exception as exc:
             self._log_error("PAPER_TICK", str(exc))
+        finally:
+            self._tick_inflight = False
 
     def _parse_and_execute_paper_trade(self, text):
-        lower = text.lower()
+        lower = text.lower().strip()
         if "paper" not in lower:
             return False
-        side = "SELL" if ("sell" in lower or "short" in lower) else "BUY"
 
-        cap_match = re.search(r"(?:cap|capital|rs|₹|inr)?\s*(\d+(?:\.\d+)?)\s*(?:k)?", lower)
-        capital = float(cap_match.group(1)) if cap_match else 10000.0
-        if "k" in lower and cap_match and re.search(rf"{re.escape(cap_match.group(1))}\s*k\b", lower):
-            capital *= 1000.0
-        capital = max(100.0, capital)
+        # Set dynamic SL / Target alert on open paper position
+        if "alert" in lower:
+            open_pos = [p for p in self.paper_positions if p.get("status", "OPEN") == "OPEN"]
+            if not open_pos:
+                self._append_output("JARVIS: Alert set karne ke liye koi open paper trade nahi hai.")
+                return True
+            m_sym = re.search(r"\b(?:paper\s+)?alert\s+([a-zA-Z0-9_-]{2,20})\b", lower)
+            target_sym = m_sym.group(1).upper() if m_sym else None
+            sl_m = re.search(r"\b(?:sl|stop|stoploss)\s*(\d+(?:\.\d+)?)\b", lower)
+            tgt_m = re.search(r"\b(?:tgt|target|tp)\s*(\d+(?:\.\d+)?)\b", lower)
+            sl_val = float(sl_m.group(1)) if sl_m else None
+            tgt_val = float(tgt_m.group(1)) if tgt_m else None
+            if sl_val is None and tgt_val is None:
+                self._append_output(
+                    "JARVIS: Use 'paper alert NIFTY sl 24350 tgt 24800'."
+                )
+                return True
+            updated = 0
+            for p in open_pos:
+                if target_sym and str(p.get("symbol", "")).upper() != target_sym:
+                    continue
+                if sl_val is not None:
+                    p["sl"] = sl_val
+                if tgt_val is not None:
+                    p["tgt"] = tgt_val
+                p["alert_triggered"] = False
+                updated += 1
+            self._save_paper_positions()
+            msg = f"Updated alert levels on {updated} paper trade(s) (SL={sl_val}, TGT={tgt_val})."
+            self._append_output(f"JARVIS: {msg}")
+            self.status_label.text = f"Status: {msg}"
+            return True
+
+        # Paper status / summary command
+        if any(k in lower for k in ("status", "summary", "pnl", "report", "book")):
+            open_pos = [p for p in self.paper_positions if p.get("status", "OPEN") == "OPEN"]
+            closed_pos = [p for p in self.paper_positions if p.get("status") == "CLOSED"]
+            u_pnl = sum(self._position_pnl(p) for p in open_pos)
+            r_pnl = sum(float(p.get("closed_pnl", 0.0) or 0.0) for p in closed_pos)
+            u_sign = "+" if u_pnl >= 0 else "-"
+            r_sign = "+" if r_pnl >= 0 else "-"
+            lines = [
+                f"Paper Book -> Open: {len(open_pos)} | Closed: {len(closed_pos)}",
+                f"Unrealized P&L: {u_sign}₹{abs(u_pnl):,.2f} | Realized P&L: {r_sign}₹{abs(r_pnl):,.2f}",
+            ]
+            for p in open_pos[-5:]:
+                pnl = self._position_pnl(p)
+                s = "+" if pnl >= 0 else "-"
+                lines.append(
+                    f"- {p.get('side')} {p.get('symbol')} | Qty {p.get('qty')} @ {float(p.get('entry_price', 0)):.2f} "
+                    f"(LTP {float(p.get('ltp', 0)):.2f}) -> {s}₹{abs(pnl):,.2f}"
+                )
+            msg = "\n".join(lines)
+            self._append_output(f"JARVIS:\n{msg}")
+            self.status_label.text = f"Status: Open {len(open_pos)} | Unrealized {u_sign}₹{abs(u_pnl):,.2f}"
+            return True
+
+        # Close paper trade command
+        if "close" in lower or "exit" in lower:
+            open_pos = [p for p in self.paper_positions if p.get("status", "OPEN") == "OPEN"]
+            if not open_pos:
+                self._append_output("JARVIS: Koi open paper trade nahi hai.")
+                return True
+            target_sym = None
+            m_sym = re.search(
+                r"\b(?:paper\s+)?(?:close|exit)\s+(?:paper\s+)?([a-zA-Z0-9_-]{2,20})\b", lower
+            )
+            if m_sym and m_sym.group(1) not in ("all", "trade", "trades", "position", "positions"):
+                target_sym = m_sym.group(1).upper()
+
+            closed_pnl = 0.0
+            closed_count = 0
+            for p in open_pos:
+                if target_sym and str(p.get("symbol", "")).upper() != target_sym:
+                    continue
+                pnl = self._position_pnl(p)
+                p["status"] = "CLOSED"
+                p["closed_pnl"] = round(pnl, 2)
+                closed_pnl += pnl
+                closed_count += 1
+
+            self._save_paper_positions()
+            self._render_paper_pnl_ui()
+            sign = "+" if closed_pnl >= 0 else "-"
+            summary = f"Closed {closed_count} paper trade(s) | Realized P&L: {sign}₹{abs(closed_pnl):,.2f}"
+            self._append_output(f"JARVIS: {summary}")
+            self.status_label.text = f"Status: {summary}"
+            self.device.speak(summary)
+            return True
+
+        # Detect explicit BUY or SELL side accurately
+        has_sell = bool(re.search(r"\b(?:sell|short)\b", lower))
+        has_buy = bool(re.search(r"\b(?:buy|long)\b", lower))
+        if has_sell and not has_buy:
+            side = "SELL"
+        elif has_buy and not has_sell:
+            side = "BUY"
+        else:
+            self._append_output(
+                "JARVIS: Specify 'buy' or 'sell' for paper trade (e.g., 'paper buy 25000 in NIFTY at 24500')."
+            )
+            return True
 
         price_match = re.search(r"(?:at|@|price)\s*(\d+(?:\.\d+)?)", lower)
         entry_price = float(price_match.group(1)) if price_match else 1000.0
         entry_price = max(1.0, entry_price)
 
+        text_without_price = (
+            re.sub(r"(?:at|@|price)\s*\d+(?:\.\d+)?", " ", lower) if price_match else lower
+        )
+        cap_match = re.search(
+            r"(?:cap|capital|rs|₹|inr)\s*(\d+(?:\.\d+)?)\s*(k)?\b|\b(\d+(?:\.\d+)?)\s*(k)\b|\b(\d{3,}(?:\.\d+)?)\b",
+            text_without_price,
+        )
+        if cap_match:
+            if cap_match.group(1) is not None:
+                capital = float(cap_match.group(1)) * (1000.0 if cap_match.group(2) == "k" else 1.0)
+            elif cap_match.group(3) is not None:
+                capital = float(cap_match.group(3)) * 1000.0
+            else:
+                capital = float(cap_match.group(5))
+        else:
+            capital = 10000.0
+        capital = max(100.0, capital)
+
         sym_match = re.search(r"\b(?:in|for)\s+([a-zA-Z0-9_-]{2,20})\b", text)
-        symbol = sym_match.group(1).upper() if sym_match else "NIFTY"
+        if sym_match:
+            symbol = sym_match.group(1).upper()
+        else:
+            fallback_sym = re.search(
+                r"\b(?:paper\s+)?(?:buy|long|sell|short)\s+(?:\d+(?:\.\d+)?k?\s+)?([a-zA-Z0-9_-]{2,20})\b",
+                text,
+            )
+            candidate = fallback_sym.group(1).lower() if fallback_sym else ""
+            if candidate and candidate not in ("cap", "capital", "rs", "inr", "at", "price"):
+                symbol = candidate.upper()
+            else:
+                symbol = "NIFTY"
 
         qty = round(capital / entry_price, 2)
         pos = {
@@ -738,6 +976,9 @@ class JarvisOmegaDashboard(BoxLayout):
             "ltp": entry_price,
             "qty": qty,
             "status": "OPEN",
+            "sl": None,
+            "tgt": None,
+            "alert_triggered": False,
         }
         self.paper_positions.append(pos)
         self._save_paper_positions()
@@ -751,6 +992,41 @@ class JarvisOmegaDashboard(BoxLayout):
         self.status_label.text = f"Status: Paper {side} {symbol} active"
         self.device.speak(f"Paper {side} {symbol} open kar diya hai. Live P&L upar dikh raha hai.")
         return True
+
+    def _trigger_symbol_scan(self, symbol):
+        api_key = (self.config_data.get("gemini_api_key") or "").strip()
+        clean_sym = re.sub(r"[^A-Za-z0-9_-]", "", str(symbol or "")).upper() or "NIFTY"
+        if not api_key:
+            self._append_output("Error: Save Gemini API Key first.")
+            return
+        self.send_btn.disabled = True
+        self.status_label.text = f"Status: Scanning {clean_sym} structure & momentum..."
+        prompt = (
+            f"Scan {clean_sym} for Indian market (NSE/BSE/Index) momentum, volume, price action, "
+            "and news context. Provide dynamic entry, stop-loss, and target zones based on market "
+            "structure. No live order execution and no fixed 1% profit, 0.9% stop-loss, or 5x leverage."
+        )
+        self._append_output(f"You: {prompt}")
+        snap_hist = list(self.history[-6:]) + [{"role": "user", "text": prompt}]
+        threading.Thread(
+            target=self._call_gemini_worker, args=(api_key, prompt, snap_hist), daemon=True
+        ).start()
+
+    def _show_diagnostics(self):
+        has_crash = os.path.exists(self.crash_log_path) and os.path.getsize(self.crash_log_path) > 0
+        open_cnt = sum(1 for p in self.paper_positions if p.get("status", "OPEN") == "OPEN")
+        closed_cnt = sum(1 for p in self.paper_positions if p.get("status") == "CLOSED")
+        contacts_cnt = len(self.config_data.get("contacts") or {})
+        has_gemini = bool((self.config_data.get("gemini_api_key") or "").strip())
+        has_angel = self._get_feed_client().has_credentials()
+        diag_text = (
+            f"Diagnostics (v{__version__}):\n"
+            f"- Gemini Key: {'Set' if has_gemini else 'Missing'} | Angel Feed: {'Configured' if has_angel else 'Not Set'}\n"
+            f"- Paper Trades: {open_cnt} Open, {closed_cnt} Closed | Knowledge Notes: {len(self.knowledge)} | Contacts: {contacts_cnt}\n"
+            f"- Crash Log: {'Present (' + self.crash_log_path + ')' if has_crash else 'Clean'}"
+        )
+        self._append_output(f"JARVIS:\n{diag_text}")
+        self.status_label.text = "Status: Diagnostics shown"
 
     def on_save_gemini_key(self, _instance):
         try:
@@ -902,12 +1178,24 @@ class JarvisOmegaDashboard(BoxLayout):
                 self.device.speak(yt_msg)
                 return
 
-            lower = prompt.lower()
+            lower = prompt.lower().strip()
+
+            if lower in ("diag", "diagnostics", "health"):
+                self._show_diagnostics()
+                return
 
             if self._parse_and_execute_paper_trade(prompt):
                 return
 
-            if ("music" in lower or "gaana" in lower or "song" in lower) and "youtube" in lower:
+            m_watch = re.match(r"^(?:watch|scan)\s+([a-zA-Z0-9_-]{2,20})\b", lower)
+            if m_watch and m_watch.group(1) not in ("nse", "bse", "market", "momentum"):
+                self._trigger_symbol_scan(m_watch.group(1))
+                return
+
+            has_media_word = bool(re.search(r"\b(?:music|gaana|song|songs)\b", lower))
+            if ("youtube" in lower and has_media_word) or re.match(
+                r"^play\b.*\b(?:music|gaana|song|songs)\b", lower
+            ):
                 self._start_youtube_mood_prompt()
                 return
 
@@ -922,6 +1210,25 @@ class JarvisOmegaDashboard(BoxLayout):
                 self._append_output(f"JARVIS: {msg}")
                 self.status_label.text = f"Status: Knowledge updated ({len(self.knowledge)})"
                 self.device.speak("Maine yeh baat learn karke save kar li hai.")
+                return
+
+            if lower.startswith("recall:") or lower.startswith("yaad:"):
+                q = prompt.split(":", 1)[1].strip().lower() if ":" in prompt else ""
+                matches = [x for x in self.knowledge if not q or q in x.lower()]
+                if matches:
+                    out = "Saved Notes:\n" + "\n".join(f"- {m}" for m in matches[-10:])
+                else:
+                    out = "Koi matching saved note nahi mila."
+                self._append_output(f"JARVIS:\n{out}")
+                self.status_label.text = f"Status: Recalled {len(matches)} note(s)"
+                return
+
+            if lower.startswith("forget:") or lower.startswith("bhool:"):
+                q = prompt.split(":", 1)[1].strip() if ":" in prompt else ""
+                removed = self._forget_knowledge_matching(q)
+                msg = f"Removed {removed} matching note(s)." if removed else "No matching note found."
+                self._append_output(f"JARVIS: {msg}")
+                self.status_label.text = f"Status: {msg}"
                 return
 
             if "apk" in lower and ("bana" in lower or "build" in lower or "create" in lower or "gen" in lower):
