@@ -49,12 +49,12 @@ jobs:
             ~/.buildozer
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: jarvis-omega-v8-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
+          key: jarvis-omega-v9-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            jarvis-omega-v8-${{ runner.os }}-ndk25b-bt3302-
+            jarvis-omega-v9-${{ runner.os }}-ndk25b-bt3302-
 
       - name: Install System Dependencies
-        run: |
+        run: |-
           set -e
           sudo apt-get update -y
           sudo apt-get install -y --fix-missing \
@@ -66,29 +66,23 @@ jobs:
             libffi-dev libssl-dev libltdl-dev
 
       - name: Ensure Project Files
-        run: |
+        run: |-
           set -e
 
           if [ ! -f main.py ]; then
             echo "main.py missing. Creating temporary Kivy test app."
-
-            cat > main.py <<'PY'
-from kivy.app import App
-from kivy.uix.label import Label
-
-__version__ = "1.0.0"
-
-class JarvisApp(App):
-    def build(self):
-        return Label(
-            text="JARVIS OMEGA APK BUILD SUCCESS",
-            halign="center"
-        )
-
-if __name__ == "__main__":
-    JarvisApp().run()
-PY
-
+            printf '%s\n' \
+              'from kivy.app import App' \
+              'from kivy.uix.label import Label' \
+              '' \
+              '__version__ = "1.0.0"' \
+              '' \
+              'class JarvisApp(App):' \
+              '    def build(self):' \
+              '        return Label(text="JARVIS OMEGA APK BUILD SUCCESS", halign="center")' \
+              '' \
+              'if __name__ == "__main__":' \
+              '    JarvisApp().run()' > main.py
             echo "JARVIS_FALLBACK_CREATED=true" >> "$GITHUB_ENV"
           fi
 
@@ -101,8 +95,8 @@ PY
           test -s buildozer.spec
 
       - name: Enforce Android Configuration
-        run: |
-          python - <<'PY'
+        run: |-
+          python3 - <<'PY'
           from pathlib import Path
           import re
           import os
@@ -120,7 +114,6 @@ PY
           }
 
           start = None
-
           for i, line in enumerate(lines):
               if line.strip() == "[app]":
                   start = i + 1
@@ -130,7 +123,6 @@ PY
               raise SystemExit("ERROR: [app] section missing")
 
           end = len(lines)
-
           for i in range(start, len(lines)):
               s = lines[i].strip()
               if s.startswith("[") and s.endswith("]"):
@@ -161,25 +153,15 @@ PY
 
           if os.environ.get("JARVIS_FALLBACK_CREATED") == "true":
               content = path.read_text(encoding="utf-8")
-              match = re.search(
-                  r"(?m)^requirements\s*=\s*(.*)$", content
-              )
+              match = re.search(r"(?m)^requirements\s*=\s*(.*)$", content)
 
               if match:
                   current = match.group(1).strip()
-                  items = [
-                      x.strip() for x in current.split(",") if x.strip()
-                  ]
-
+                  items = [x.strip() for x in current.split(",") if x.strip()]
                   if not any(x.lower() == "kivy" for x in items):
                       items.append("kivy")
-
                   replacement = "requirements = " + ",".join(items)
-                  content = (
-                      content[:match.start()]
-                      + replacement
-                      + content[match.end():]
-                  )
+                  content = content[:match.start()] + replacement + content[match.end():]
               else:
                   content = re.sub(
                       r"(?m)^\[app\]\s*$",
@@ -197,10 +179,10 @@ PY
           grep -nE '^(android\.(api|minapi|ndk|build_tools|accept_sdk_license|skip_update)|requirements)[[:space:]]*=' buildozer.spec || true
 
       - name: Create Buildozer Virtual Environment
-        run: |
+        run: |-
           set -e
 
-          python -m venv .venv
+          python3 -m venv .venv
           source .venv/bin/activate
 
           python -m pip install "pip==24.3.1" "setuptools<75" "wheel"
@@ -211,11 +193,10 @@ PY
           buildozer --version
 
       - name: Install Android Command Line Tools
-        run: |
+        run: |-
           set -e
 
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-
           mkdir -p "$SDK_ROOT/cmdline-tools" "$SDK_ROOT/tools/bin"
 
           if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
@@ -227,9 +208,7 @@ PY
             unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdtools_tmp
 
             rm -rf "$SDK_ROOT/cmdline-tools/latest"
-
-            mv /tmp/cmdtools_tmp/cmdline-tools \
-              "$SDK_ROOT/cmdline-tools/latest"
+            mv /tmp/cmdtools_tmp/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
 
             rm -rf /tmp/cmdtools_tmp /tmp/cmdline-tools.zip
           fi
@@ -250,49 +229,31 @@ PY
           test -x "$SDK_ROOT/tools/bin/sdkmanager"
 
       - name: Accept Licenses and Install Android SDK
-        run: |
+        run: |-
           set -e
 
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
           SDKMANAGER="$SDK_ROOT/tools/bin/sdkmanager"
 
-          "$SDKMANAGER" \
-            --sdk_root="$SDK_ROOT" \
-            --licenses < <(yes)
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
 
-          "$SDKMANAGER" \
-            --sdk_root="$SDK_ROOT" \
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
             "platforms;android-33" \
             "build-tools;33.0.2"
 
       - name: Verify Android SDK and AIDL
-        run: |
+        run: |-
           set -e
 
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
           SDKMANAGER="$SDK_ROOT/tools/bin/sdkmanager"
           AIDL="$SDK_ROOT/build-tools/33.0.2/aidl"
 
-          test -x "$SDKMANAGER" || {
-            echo "ERROR: sdkmanager missing"
-            exit 1
-          }
-
-          test -x "$AIDL" || {
-            echo "ERROR: aidl missing"
-            exit 1
-          }
-
-          test -d "$SDK_ROOT/platforms/android-33" || {
-            echo "ERROR: Android API 33 missing"
-            exit 1
-          }
-
-          test -x "$SDK_ROOT/platform-tools/adb" || {
-            echo "ERROR: adb missing"
-            exit 1
-          }
+          test -x "$SDKMANAGER" || { echo "ERROR: sdkmanager missing"; exit 1; }
+          test -x "$AIDL" || { echo "ERROR: aidl missing"; exit 1; }
+          test -d "$SDK_ROOT/platforms/android-33" || { echo "ERROR: Android API 33 missing"; exit 1; }
+          test -x "$SDK_ROOT/platform-tools/adb" || { echo "ERROR: adb missing"; exit 1; }
 
           set +e
           "$AIDL" >/tmp/aidl-check.log 2>&1
@@ -306,34 +267,29 @@ PY
           fi
 
           "$SDKMANAGER" --version
-
           echo "SDK and AIDL verification successful."
 
       - name: Build Android Debug APK
-        run: |
+        run: |-
           set -e
           set -o pipefail
 
           source .venv/bin/activate
 
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-
           export ANDROID_HOME="$SDK_ROOT"
           export ANDROID_SDK_ROOT="$SDK_ROOT"
           export ANDROIDSDK="$SDK_ROOT"
-
           export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$SDK_ROOT/tools/bin:$SDK_ROOT/platform-tools:$SDK_ROOT/build-tools/33.0.2:$PATH"
 
           buildozer -v android debug 2>&1 | tee build.log
 
       - name: Package APK and Generate SHA256
         if: success()
-        run: |
+        run: |-
           set -e
-
           mkdir -p artifacts_out
           shopt -s nullglob
-
           apks=(bin/*.apk)
 
           if [ ${#apks[@]} -eq 0 ]; then
@@ -342,7 +298,6 @@ PY
           fi
 
           cp -v "${apks[@]}" artifacts_out/
-
           cd artifacts_out
           sha256sum *.apk > SHA256SUMS.txt
           ls -lh
@@ -358,13 +313,10 @@ PY
 
       - name: Show Build Failure Log
         if: failure()
-        run: |
+        run: |-
           if [ -f build.log ]; then
             echo "===== BUILD ERROR MATCHES ====="
-            grep -iE \
-              "(error|exception|failed|permission denied|no such file|importerror)" \
-              build.log | tail -n 50 || true
-
+            grep -iE "(error|exception|failed|permission denied|no such file|importerror)" build.log | tail -n 50 || true
             echo "===== LAST 100 LINES ====="
             tail -n 100 build.log
           else
