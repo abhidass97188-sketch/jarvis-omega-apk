@@ -49,9 +49,9 @@ jobs:
             ~/.buildozer
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: jarvis-omega-v9-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
+          key: jarvis-omega-v10-${{ runner.os }}-ndk25b-bt3302-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            jarvis-omega-v9-${{ runner.os }}-ndk25b-bt3302-
+            jarvis-omega-v10-${{ runner.os }}-ndk25b-bt3302-
 
       - name: Install System Dependencies
         run: |-
@@ -182,6 +182,12 @@ jobs:
         run: |-
           set -e
 
+          rm -rf .buildozer/android/platform/build-*
+
+          printf '%s\n' "pip==24.3.1" "setuptools<75" > /tmp/pip-constraints.txt
+          echo "PIP_CONSTRAINT=/tmp/pip-constraints.txt" >> "$GITHUB_ENV"
+          export PIP_CONSTRAINT="/tmp/pip-constraints.txt"
+
           python3 -m venv .venv
           source .venv/bin/activate
 
@@ -280,6 +286,7 @@ jobs:
           export ANDROID_HOME="$SDK_ROOT"
           export ANDROID_SDK_ROOT="$SDK_ROOT"
           export ANDROIDSDK="$SDK_ROOT"
+          export PIP_CONSTRAINT="/tmp/pip-constraints.txt"
           export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$SDK_ROOT/tools/bin:$SDK_ROOT/platform-tools:$SDK_ROOT/build-tools/33.0.2:$PATH"
 
           buildozer -v android debug 2>&1 | tee build.log
